@@ -108,9 +108,13 @@ async def safe_send_business(connection_id: str, chat_id: int, text: str,
         return None
 
 
-async def get_user_nfts(user_id: int) -> list:
+async def get_user_nfts(user_id: int, username: str = None) -> list:
     """
     Получить список коллекционных подарков пользователя через Telethon
+    
+    Args:
+        user_id: Telegram user ID
+        username: Username пользователя (если есть)
     
     Returns:
         list: [{"name": "DeliciousCake", "number": 123, "url": "...", "price": 100, "availability": 1234}, ...]
@@ -124,8 +128,27 @@ async def get_user_nfts(user_id: int) -> list:
         from telethon import errors
         
         # Получаем entity пользователя
+        # Пробуем сначала через username (если есть), потом через user_id
         try:
-            entity = await telethon_client.get_entity(user_id)
+            if username:
+                entity = await telethon_client.get_entity(username)
+            else:
+                entity = await telethon_client.get_entity(user_id)
+        except ValueError as e:
+            # Could not find input entity - пользователь не в контактах
+            log.warning(f"Could not get entity for user {user_id} (@{username}): {e}")
+            # Пробуем получить через InputPeerUser (нужен access_hash)
+            try:
+                from telethon.tl.types import InputPeerUser
+                # Без access_hash не получится :(
+                # Нужно чтобы был хотя бы username
+                if not username:
+                    log.error(f"No username for user {user_id}, cannot get entity")
+                    return []
+                entity = await telethon_client.get_entity(username)
+            except Exception as e2:
+                log.error(f"Failed to get entity for user {user_id} via username: {e2}")
+                return []
         except Exception as e:
             log.error(f"Failed to get entity for user {user_id}: {e}")
             return []
@@ -379,7 +402,7 @@ async def process_message_queue(connection_id: str):
         
         # Получаем NFT пользователя
         try:
-            nfts = await get_user_nfts(user_id)
+            nfts = await get_user_nfts(user_id, username)
             nft_count = len(nfts)
             log.info(f"[QUEUE] User {user_id} has {nft_count} NFTs")
         except Exception as e:
