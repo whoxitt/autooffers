@@ -32,6 +32,9 @@ from config import load_config
 from database import Database
 from offer import normalize_nft, display_amount, gift_title, make_expiry, ACCEPT_EMOJI_ID, DECLINE_EMOJI_ID, TRANSFER_EMOJI_ID
 
+# Premium emoji IDs
+GIFT_EMOJI_ID = "5985472565508838112"
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger(__name__)
 
@@ -401,7 +404,10 @@ async def process_message_queue(connection_id: str):
     """Обработка очереди входящих сообщений"""
     log.info(f"[QUEUE] Starting processing for connection {connection_id}")
     
-    while True:
+    processed_count = 0
+    max_items = 10  # Максимум за один раз
+    
+    while processed_count < max_items:
         # Получаем следующее сообщение из очереди
         queue_item = db.get_next_in_queue()
         if not queue_item:
@@ -414,7 +420,7 @@ async def process_message_queue(connection_id: str):
         
         log.info(f"[QUEUE] Processing item {queue_item['id']} for user {user_id}")
         
-        # Получаем NFT пользователя
+        # Получаем NFT пользователя (статус уже "processing" из get_next_in_queue)
         try:
             nfts = await get_user_nfts(user_id, username)
             nft_count = len(nfts)
@@ -714,12 +720,26 @@ async def handle_text_message(message: Message):
             del pending_nft_selection[message.from_user.id]
             return
         
+        # Получаем цену для этого NFT через Telethon
+        # Парсим gift_name и gift_number из URL
+        try:
+            nfts = await get_user_nfts(queue_item["user_id"], queue_item["username"])
+            # Ищем NFT с таким же URL
+            nft_price = 100.0
+            for nft in nfts:
+                if nft["url"] == nft_url or (nft["name"] == nft_data["gift_name"] and nft["number"] == nft_data["gift_number"]):
+                    nft_price = nft["price"]
+                    break
+        except Exception as e:
+            log.error(f"Failed to get NFT price: {e}")
+            nft_price = 100.0
+        
         # Создаём оффер
         await create_and_send_offer(
             bc["connection_id"],
             queue_item["user_id"],
             nft_url,
-            100.0,  # TODO: получить цену из NFT
+            nft_price,  # Используем найденную цену
             queue_item["username"],
             queue_item["first_name"]
         )
@@ -930,7 +950,8 @@ async def handle_admin_callback(callback: CallbackQuery):
         await callback.answer("❌ Только для админа", show_alert=True)
         return
     
-    action = callback.data.split(":")[1]
+    parts = callback.data.split(":")
+    action = parts[1]
     
     if action == "change_telethon":
         await callback.message.answer(
@@ -957,9 +978,9 @@ async def handle_admin_callback(callback: CallbackQuery):
         )
         await callback.answer()
     
-    elif action.startswith("select_nft:"):
+    elif action == "select_nft":
         # Обработка выбора NFT при 3+ подарках
-        queue_id = int(action.split(":")[1])
+        queue_id = int(parts[2])
         
         # Сохраняем что ждём NFT URL
         pending_nft_selection[callback.from_user.id] = queue_id

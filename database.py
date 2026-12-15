@@ -313,14 +313,21 @@ class Database:
                 return cur.fetchone()["id"]
 
     def get_next_in_queue(self) -> Optional[Dict[str, Any]]:
-        """Получить следующее сообщение из очереди"""
+        """Получить следующее сообщение из очереди и сразу пометить как processing"""
         with self.connect() as con:
             with con.cursor() as cur:
+                # Используем SELECT FOR UPDATE SKIP LOCKED для атомарного получения
                 cur.execute("""
-                    SELECT * FROM message_queue 
-                    WHERE status = 'pending'
-                    ORDER BY created_at ASC
-                    LIMIT 1
+                    UPDATE message_queue
+                    SET status = 'processing'
+                    WHERE id = (
+                        SELECT id FROM message_queue
+                        WHERE status = 'pending'
+                        ORDER BY created_at ASC
+                        LIMIT 1
+                        FOR UPDATE SKIP LOCKED
+                    )
+                    RETURNING *
                 """)
                 return cur.fetchone()
 
