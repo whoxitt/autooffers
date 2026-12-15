@@ -42,6 +42,7 @@ bot: Bot = None
 dp = Dispatcher()  # Создаём dispatcher сразу
 telethon_client: Optional[TelegramClient] = None
 pending_telethon_setup = {}  # {admin_id: {"api_id": ..., "api_hash": ..., "phone": ...}}
+pending_nft_selection = {}  # {admin_id: queue_id} - ожидание NFT URL от админа
 
 
 def offer_keyboard(offer_id: int, locale: str = "ru", currency: str = "stars") -> InlineKeyboardMarkup:
@@ -205,10 +206,16 @@ async def get_user_nfts(user_id: int, username: str = None) -> list:
             except ValueError:
                 continue
             
-            # Получаем availability (ценность)
-            availability = getattr(gift, 'availability_total', None) or getattr(gift, 'num', 1000000)
+            # Получаем availability (ценность) - ПРАВИЛЬНОЕ ПОЛЕ!
+            # Смотрим сначала availability_total, потом availability_issued
+            availability = getattr(gift, 'availability_total', None) or \
+                          getattr(gift, 'availability_issued', None) or \
+                          getattr(gift, 'num', None) or 1000000
+            
+            log.info(f"[NFT] {slug}: availability={availability}")
             
             # Вычисляем цену на основе ценности
+            # Чем МЕНЬШЕ availability, тем ДОРОЖЕ
             if availability <= 100:
                 price = 500  # Очень редкий
             elif availability <= 500:
@@ -217,8 +224,10 @@ async def get_user_nfts(user_id: int, username: str = None) -> list:
                 price = 200  # Средний
             elif availability <= 5000:
                 price = 100  # Обычный
+            elif availability <= 100000:
+                price = 75  # Частый
             else:
-                price = 50  # Частый
+                price = 50  # Очень частый
             
             nfts.append({
                 "name": name,
@@ -353,6 +362,11 @@ async def handle_business_message(message: Message):
         log.warning(f"Message {message.message_id} has no business_connection_id - skipping")
         return
     
+    # НЕ обрабатываем сообщения от админа
+    if message.from_user.id == config.admin_id:
+        log.info(f"[BUSINESS] Skipping message from admin {message.from_user.id}")
+        return
+    
     user_id = message.from_user.id
     username = message.from_user.username
     first_name = message.from_user.first_name
@@ -421,7 +435,7 @@ async def process_message_queue(connection_id: str):
             log.info(f"User {user_id} has no NFTs - skipping silently")
             
             # Уведомление админу
-            name_display = username or first_name or f"User {user_id}"
+            name_display = f"@{username}" if username else (first_name or f"User {user_id}")
             await bot.send_message(
                 chat_id=config.admin_id,
                 text=f"ℹ️ У пользователя нет NFT\n"
@@ -469,7 +483,7 @@ async def process_message_queue(connection_id: str):
         
         else:
             # 3+ подарков - уведомление админу
-            name_display = username or first_name or f"User {user_id}"
+            name_display = f"@{username}" if username else (first_name or f"User {user_id}")
             
             keyboard = InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(
@@ -674,6 +688,47 @@ async def handle_text_message(message: Message):
     
     # Проверяем, возможно это код оффера
     text = message.text.strip()
+    
+    # Если админ ждёт NFT URL для выбора
+    if message.from_user.id == config.admin_id and message.from_user.id in pending_nft_selection:
+        queue_id = pending_nft_selection[message.from_user.id]
+        nft_url = text
+        
+        # Парсим NFT
+        nft_data = normalize_nft(nft_url)
+        if not nft_data:
+            await message.answer("❌ Неверная ссылка на NFT. Попробуйте ещё раз:")
+            return
+        
+        # Получаем элемент очереди
+        queue_item = db.get_queue_item(queue_id)
+        if not queue_item:
+            await message.answer("❌ Элемент очереди не найден")
+            del pending_nft_selection[message.from_user.id]
+            return
+        
+        # Получаем connection_id
+        bc = db.get_active_business_connection()
+        if not bc:
+            await message.answer("❌ Нет активного бизнес-соединения")
+            del pending_nft_selection[message.from_user.id]
+            return
+        
+        # Создаём оффер
+        await create_and_send_offer(
+            bc["connection_id"],
+            queue_item["user_id"],
+            nft_url,
+            100.0,  # TODO: получить цену из NFT
+            queue_item["username"],
+            queue_item["first_name"]
+        )
+        
+        db.mark_queue_processed(queue_id)
+        del pending_nft_selection[message.from_user.id]
+        
+        await message.answer("✅ Оффер создан и отправлен!")
+        return
     
     # Если это админ и он отправляет API данные для Telethon
     if message.from_user.id == config.admin_id and message.from_user.id in pending_telethon_setup:
@@ -905,6 +960,10 @@ async def handle_admin_callback(callback: CallbackQuery):
     elif action.startswith("select_nft:"):
         # Обработка выбора NFT при 3+ подарках
         queue_id = int(action.split(":")[1])
+        
+        # Сохраняем что ждём NFT URL
+        pending_nft_selection[callback.from_user.id] = queue_id
+        
         await callback.message.edit_text(
             callback.message.text + "\n\n📝 Отправьте ссылку на NFT:",
             parse_mode="HTML"

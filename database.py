@@ -346,6 +346,13 @@ class Database:
                     WHERE id = %s
                 """, (queue_id,))
 
+    def get_queue_item(self, queue_id: int) -> Optional[Dict[str, Any]]:
+        """Получить элемент очереди по ID"""
+        with self.connect() as con:
+            with con.cursor() as cur:
+                cur.execute("SELECT * FROM message_queue WHERE id = %s", (queue_id,))
+                return cur.fetchone()
+
     # === Global Transfer Profile ===
     def set_global_transfer_profile(self, username: str = None):
         """Установить глобальный профиль для кнопки Transfer"""
