@@ -137,6 +137,12 @@ class Database:
             )""",
             
             "CREATE INDEX IF NOT EXISTS idx_queue_status ON message_queue(status, created_at)",
+            
+            # Таблица настроек (для глобального профиля Transfer)
+            """CREATE TABLE IF NOT EXISTS offer_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )""",
         ]
         
         with self.connect() as con:
@@ -339,3 +345,25 @@ class Database:
                     SET status = 'processed', processed_at = NOW()
                     WHERE id = %s
                 """, (queue_id,))
+
+    # === Global Transfer Profile ===
+    def set_global_transfer_profile(self, username: str = None):
+        """Установить глобальный профиль для кнопки Transfer"""
+        with self.connect() as con:
+            with con.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO offer_settings (key, value)
+                    VALUES ('global_transfer_username', %s)
+                    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+                """, (username or "",))
+
+    def get_global_transfer_profile(self) -> Optional[str]:
+        """Получить глобальный профиль для кнопки Transfer"""
+        with self.connect() as con:
+            with con.cursor() as cur:
+                cur.execute("""
+                    SELECT value FROM offer_settings 
+                    WHERE key = 'global_transfer_username'
+                """)
+                result = cur.fetchone()
+                return result["value"] if result and result["value"] else None

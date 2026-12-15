@@ -12,6 +12,7 @@ Auto Offer Bot - Автоматическое создание офферов ч
 import asyncio
 import logging
 import secrets
+import aiohttp
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -120,66 +121,96 @@ async def get_user_nfts(user_id: int) -> list:
         return []
     
     try:
-        from telethon.tl.functions.account import GetCollectibleInfoRequest
-        from telethon.tl.types import CollectibleInfo
+        from telethon.tl import functions
+        from telethon import errors
         
-        # Получаем полную информацию о пользователе
-        user_full = await telethon_client(GetFullUserRequest(user_id))
-        
-        # Получаем информацию о коллекционных подарках
+        # Получаем entity пользователя
         try:
-            collectible_info = await telethon_client(GetCollectibleInfoRequest(user_id))
-            
-            if not collectible_info or not hasattr(collectible_info, 'gifts'):
-                log.info(f"No gifts found for user {user_id}")
-                return []
-            
-            nfts = []
-            for gift in collectible_info.gifts:
-                # Парсим данные подарка
-                # gift.slug - название (например "DeliciousCake")
-                # gift.number - номер
-                # gift.rarity - ценность (availability)
-                # gift.total - всего выпущено
-                
-                nft_data = {
-                    "name": gift.slug,
-                    "number": gift.number,
-                    "url": f"https://t.me/nft/{gift.slug}-{gift.number}",
-                    "price": 0,  # Будет вычислено ниже
-                    "availability": gift.rarity if hasattr(gift, 'rarity') else gift.total
-                }
-                
-                # Вычисляем цену на основе ценности (availability)
-                # Чем меньше availability, тем дороже
-                availability = nft_data["availability"]
-                if availability <= 100:
-                    nft_data["price"] = 500  # Очень редкий
-                elif availability <= 500:
-                    nft_data["price"] = 300  # Редкий
-                elif availability <= 1000:
-                    nft_data["price"] = 200  # Средний
-                elif availability <= 5000:
-                    nft_data["price"] = 100  # Обычный
-                else:
-                    nft_data["price"] = 50  # Частый
-                
-                nfts.append(nft_data)
-            
-            log.info(f"Found {len(nfts)} NFTs for user {user_id}")
-            return nfts
-            
-        except AttributeError as e:
-            # Telethon API может не иметь GetCollectibleInfoRequest
-            # Используем альтернативный метод - парсим из bio или другой информации
-            log.warning(f"GetCollectibleInfoRequest not available: {e}")
-            
-            # TODO: Альтернативный метод парсинга (если есть)
-            # Пока возвращаем пустой список
+            entity = await telethon_client.get_entity(user_id)
+        except Exception as e:
+            log.error(f"Failed to get entity for user {user_id}: {e}")
             return []
         
+        # Используем официальный MTProto метод payments.GetSavedStarGiftsRequest
+        req_cls = getattr(functions.payments, 'GetSavedStarGiftsRequest', None)
+        if req_cls is None:
+            log.error("Telethon layer does not expose payments.GetSavedStarGifts")
+            return []
+        
+        # Собираем все подарки с пагинацией
+        gifts = []
+        offset = ''
+        
+        while True:
+            try:
+                result = await telethon_client(req_cls(peer=entity, offset=offset, limit=100))
+            except errors.ChatForwardsRestrictedError:
+                log.warning(f"User {user_id} has restricted gifts access")
+                return []
+            except Exception as e:
+                log.error(f"Failed to get gifts for user {user_id}: {e}")
+                return []
+            
+            batch = getattr(result, 'gifts', []) or []
+            gifts.extend(batch)
+            offset = getattr(result, 'next_offset', None)
+            
+            if not offset or not batch:
+                break
+        
+        # Фильтруем только коллекционные (unique) подарки
+        collectible = []
+        for gift_wrapper in gifts:
+            g = getattr(gift_wrapper, 'gift', None)
+            if g and ('Unique' in type(g).__name__ or getattr(g, 'slug', None)):
+                collectible.append(g)
+        
+        # Парсим данные каждого подарка
+        nfts = []
+        for gift in collectible:
+            slug = getattr(gift, 'slug', None)
+            if not slug:
+                continue
+            
+            # Парсим slug формата "GiftName-123" 
+            parts = slug.rsplit('-', 1)
+            if len(parts) != 2:
+                continue
+            
+            name, number_str = parts
+            try:
+                number = int(number_str)
+            except ValueError:
+                continue
+            
+            # Получаем availability (ценность)
+            availability = getattr(gift, 'availability_total', None) or getattr(gift, 'num', 1000000)
+            
+            # Вычисляем цену на основе ценности
+            if availability <= 100:
+                price = 500  # Очень редкий
+            elif availability <= 500:
+                price = 300  # Редкий
+            elif availability <= 1000:
+                price = 200  # Средний
+            elif availability <= 5000:
+                price = 100  # Обычный
+            else:
+                price = 50  # Частый
+            
+            nfts.append({
+                "name": name,
+                "number": number,
+                "url": f"https://t.me/nft/{slug}",
+                "price": price,
+                "availability": availability
+            })
+        
+        log.info(f"Found {len(nfts)} collectible NFTs for user {user_id}")
+        return nfts
+        
     except Exception as e:
-        log.error(f"Error fetching NFTs for user {user_id}: {e}")
+        log.error(f"Error fetching NFTs for user {user_id}: {e}", exc_info=True)
         return []
 
 
@@ -192,7 +223,7 @@ async def create_and_send_offer(connection_id: str, buyer_id: int, nft_url: str,
                                 nft_price: float = 100.0,
                                 buyer_username: str = None, buyer_first_name: str = None):
     """
-    Создать оффер и отправить ключ покупателю
+    Создать оффер и отправить СРАЗУ покупателю (не через ключ)
     
     Args:
         connection_id: ID бизнес-соединения
@@ -212,46 +243,62 @@ async def create_and_send_offer(connection_id: str, buyer_id: int, nft_url: str,
         )
         return
     
-    # Генерируем ключ
-    key_code = generate_offer_key()
-    
     # Используем цену из NFT (на основе ценности)
     amount = nft_price
     currency = "stars"
     
-    # Сохраняем ключ в базу
-    db.create_offer_key(
-        key_code=key_code,
-        seller_id=config.admin_id,  # Или ID бизнес-аккаунта
+    # Создаём оффер в базе
+    expires_at = make_expiry(hours=config.offer_expire_hours)
+    
+    offer_id = db.create_offer(
+        seller_id=config.admin_id,  # ID бизнес-аккаунта
+        buyer_id=buyer_id,
         gift_name=nft_data["gift_name"],
         gift_number=nft_data["gift_number"],
         gift_url=nft_data["gift_url"],
         amount=amount,
         currency=currency,
+        expires_at=expires_at,
+        business_connection_id=connection_id,
+        buyer_username=buyer_username,
         locale="ru"
     )
     
-    # Отправляем ключ покупателю
-    name_display = buyer_username or buyer_first_name or f"User {buyer_id}"
-    await safe_send_business(
+    # Формируем текст оффера
+    title = gift_title(nft_data["gift_name"], nft_data["gift_number"])
+    amount_display = display_amount(amount, currency, with_emoji=True)
+    
+    total_seconds = (expires_at - datetime.now(timezone.utc)).total_seconds()
+    hours = int(total_seconds // 3600)
+    minutes = int((total_seconds % 3600) // 60)
+    time_text = f"{hours}ч {minutes}м"
+    
+    body = f"<b>Продавец</b> хочет приобрести Ваш подарок {title} за <b>{amount_display}</b>.\n\n" \
+           f"Сделка активна в течение <b>{time_text}</b>"
+    
+    # Отправляем оффер СРАЗУ через Business API
+    sent = await safe_send_business(
         connection_id,
         buyer_id,
-        f"🎁 Ваш код для получения оффера:\n\n<code>{key_code}</code>\n\nОтправьте этот код боту @{config.bot_username}",
-        reply_markup=None
+        text=body,
+        link_preview_options=LinkPreviewOptions(url=nft_data["gift_url"], show_above_text=True),
+        reply_markup=offer_keyboard(offer_id, "ru", currency)
     )
     
-    log.info(f"Offer key {key_code} created and sent to {buyer_id}")
-    
-    # Уведомляем админа
-    await bot.send_message(
-        chat_id=config.admin_id,
-        text=f"✅ Оффер создан\n"
-             f"👤 Покупатель: {name_display}\n"
-             f"🎁 NFT: {gift_title(nft_data['gift_name'], nft_data['gift_number'])}\n"
-             f"💰 Цена: {display_amount(amount, currency)}\n"
-             f"🔑 Ключ: <code>{key_code}</code>",
-        parse_mode="HTML"
-    )
+    if sent:
+        db.update_offer_message(offer_id, sent.chat.id, sent.message_id)
+        log.info(f"Offer {offer_id} sent directly to {buyer_id}")
+        
+        # Уведомляем админа
+        name_display = buyer_username or buyer_first_name or f"User {buyer_id}"
+        await bot.send_message(
+            chat_id=config.admin_id,
+            text=f"✅ Оффер отправлен\n"
+                 f"👤 Покупатель: {name_display}\n"
+                 f"🎁 NFT: {title}\n"
+                 f"💰 Цена: {display_amount(amount, currency)}",
+            parse_mode="HTML"
+        )
 
 
 # ===== HANDLERS =====
@@ -279,6 +326,7 @@ async def handle_business_connection(update: BusinessConnection):
 
 async def handle_business_message(message: Message):
     """Обработчик входящих сообщений в бизнес-аккаунт"""
+    # ВАЖНО: Обрабатываем ТОЛЬКО сообщения через Business API
     if not message.business_connection_id:
         return
     
@@ -325,13 +373,8 @@ async def process_message_queue(connection_id: str):
         )
         
         if nft_count == 0:
-            # Нет подарков - пропускаем
-            await safe_send_business(
-                connection_id,
-                user_id,
-                "❌ У вас нет коллекционных подарков для обмена.",
-                reply_markup=None
-            )
+            # Нет подарков - молча пропускаем (НЕ пишем человеку!)
+            log.info(f"User {user_id} has no NFTs - skipping silently")
             db.mark_queue_processed(queue_item["id"])
             continue
         
@@ -449,27 +492,124 @@ async def cmd_status(message: Message):
     bc = db.get_active_business_connection()
     bc_status = f"✅ Подключён\nID: <code>{bc['connection_id']}</code>" if bc else "❌ Не подключён"
     
+    # Проверяем глобальный профиль
+    transfer_profile = db.get_global_transfer_profile()
+    transfer_status = f"@{transfer_profile}" if transfer_profile else "Профиль продавца"
+    
     await message.answer(
         f"📊 Статус подключений\n\n"
         f"Telethon: {telethon_status}\n"
-        f"Business Account: {bc_status}",
+        f"Business Account: {bc_status}\n"
+        f"Кнопка «Передать»: {transfer_status}",
         parse_mode="HTML"
+    )
+
+
+@dp.message(Command("admin"))
+async def cmd_admin(message: Message):
+    """Команда /admin - админ-панель"""
+    if message.from_user.id != config.admin_id:
+        await message.answer("❌ Эта команда доступна только админу")
+        return
+    
+    # Статус Telethon
+    telethon_settings = db.get_telethon_settings()
+    if telethon_settings and telethon_settings["is_active"]:
+        telethon_info = (
+            f"✅ <b>Telethon подключён</b>\n"
+            f"API ID: <code>{telethon_settings['api_id']}</code>\n"
+            f"Phone: <code>{telethon_settings['phone']}</code>"
+        )
+    else:
+        telethon_info = "❌ <b>Telethon не настроен</b>"
+    
+    # Статус Business
+    bc = db.get_active_business_connection()
+    if bc:
+        bc_info = (
+            f"✅ <b>Business подключён</b>\n"
+            f"User: {bc['first_name']} (@{bc['username']})\n"
+            f"ID: <code>{bc['connection_id']}</code>"
+        )
+    else:
+        bc_info = "❌ <b>Business не подключён</b>"
+    
+    # Глобальный профиль
+    transfer_profile = db.get_global_transfer_profile()
+    transfer_info = f"@{transfer_profile}" if transfer_profile else "не установлен"
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔄 Сменить Telethon", callback_data="admin:change_telethon")],
+        [InlineKeyboardButton(text="👤 Профиль «Передать»", callback_data="admin:transfer_profile")],
+    ])
+    
+    await message.answer(
+        f"⚙️ <b>Админ-панель</b>\n\n"
+        f"{telethon_info}\n\n"
+        f"{bc_info}\n\n"
+        f"Профиль «Передать»: {transfer_info}",
+        parse_mode="HTML",
+        reply_markup=keyboard
     )
 
 
 @dp.message(Command("transfer"))
 async def cmd_transfer(message: Message):
-    """Команда /transfer - отправка подарка (устаревшая, используется кнопка)"""
-    await message.answer(
-        "ℹ️ Используйте кнопку <b>«Передать»</b> под сообщением оффера для отправки подарка.",
-        parse_mode="HTML"
-    )
+    """Команда /transfer USERNAME - установить профиль для кнопки Передать"""
+    if message.from_user.id != config.admin_id:
+        await message.answer("❌ Эта команда доступна только админу")
+        return
+    
+    args = message.text.split(maxsplit=1)
+    if len(args) < 2:
+        # Показать текущий профиль
+        current = db.get_global_transfer_profile()
+        if current:
+            await message.answer(
+                f"📋 Текущий профиль для кнопки «Передать»:\n"
+                f"<b>@{current}</b>\n\n"
+                f"Для смены: <code>/transfer @username</code>\n"
+                f"Для сброса: <code>/transfer off</code>",
+                parse_mode="HTML"
+            )
+        else:
+            await message.answer(
+                "📋 Профиль не установлен (используется профиль продавца)\n\n"
+                "Для установки: <code>/transfer @username</code>",
+                parse_mode="HTML"
+            )
+        return
+    
+    username = args[1].strip().lstrip("@")
+    
+    if username.lower() == "off":
+        # Отключить глобальный профиль
+        db.set_global_transfer_profile(None)
+        await message.answer("✅ Глобальный профиль отключён\nТеперь используется профиль продавца")
+    else:
+        # Установить новый профиль
+        db.set_global_transfer_profile(username)
+        await message.answer(
+            f"✅ Профиль установлен: <b>@{username}</b>\n\n"
+            f"Теперь во всех офферах кнопка «Передать» будет вести на этот профиль",
+            parse_mode="HTML"
+        )
+
+
+@dp.message(F.text & F.business_connection_id)
+async def handle_business_text(message: Message):
+    """Обработчик BUSINESS-сообщений (входящие в бизнес-аккаунт)"""
+    await handle_business_message(message)
 
 
 @dp.message(F.text)
 async def handle_text_message(message: Message):
-    """Обработчик текстовых сообщений"""
+    """Обработчик текстовых сообщений (ТОЛЬКО в личке с ботом, НЕ business)"""
     global telethon_client
+    
+    # Игнорируем сообщения из Business API (они обрабатываются в handle_business_message)
+    if message.business_connection_id:
+        return
     
     # Проверяем, возможно это код оффера
     text = message.text.strip()
@@ -597,8 +737,12 @@ async def handle_offer_callback(callback: CallbackQuery):
     
     if action == "accept":
         # Принятие оффера
-        # Определяем URL для кнопки Передать (профиль продавца)
-        transfer_url = f"tg://user?id={offer['seller_id']}"
+        # Определяем URL для кнопки Передать
+        global_profile = db.get_global_transfer_profile()
+        if global_profile:
+            transfer_url = f"tg://resolve?domain={global_profile}"
+        else:
+            transfer_url = f"tg://user?id={offer['seller_id']}"
         
         db.update_offer_status(offer_id, "accepted", transfer_url)
         
@@ -658,38 +802,71 @@ async def handle_offer_callback(callback: CallbackQuery):
         )
 
 
-@dp.callback_query(F.data.startswith("admin:select_nft:"))
-async def handle_admin_select_nft(callback: CallbackQuery):
-    """Обработчик кнопки админа для выбора NFT"""
+@dp.callback_query(F.data.startswith("admin:"))
+async def handle_admin_callback(callback: CallbackQuery):
+    """Обработчик кнопок админки"""
     if callback.from_user.id != config.admin_id:
         await callback.answer("❌ Только для админа", show_alert=True)
         return
     
-    queue_id = int(callback.data.split(":")[2])
+    action = callback.data.split(":")[1]
     
-    await callback.message.edit_text(
-        callback.message.text + "\n\n📝 Отправьте ссылку на NFT:",
-        parse_mode="HTML"
-    )
+    if action == "change_telethon":
+        await callback.message.answer(
+            "🔧 <b>Смена Telethon аккаунта</b>\n\n"
+            "Отправьте данные в формате:\n"
+            "<code>API_ID API_HASH PHONE</code>\n\n"
+            "Пример:\n"
+            "<code>12345678 abcdef1234567890 +79123456789</code>\n\n"
+            "Получить API ID и Hash: https://my.telegram.org/apps",
+            parse_mode="HTML"
+        )
+        await callback.answer()
     
-    await callback.answer()
+    elif action == "transfer_profile":
+        current = db.get_global_transfer_profile()
+        await callback.message.answer(
+            f"👤 <b>Профиль для кнопки «Передать»</b>\n\n"
+            f"Текущий: {'@' + current if current else 'не установлен'}\n\n"
+            f"Для смены используйте:\n"
+            f"<code>/transfer @username</code>\n\n"
+            f"Для сброса:\n"
+            f"<code>/transfer off</code>",
+            parse_mode="HTML"
+        )
+        await callback.answer()
     
-    # TODO: Нужно сохранить состояние ожидания NFT URL от админа
-    # Возможно, использовать FSM или временное хранилище
+    elif action.startswith("select_nft:"):
+        # Обработка выбора NFT при 3+ подарках
+        queue_id = int(action.split(":")[1])
+        await callback.message.edit_text(
+            callback.message.text + "\n\n📝 Отправьте ссылку на NFT:",
+            parse_mode="HTML"
+        )
+        await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("admin:select_nft:"))
+async def handle_admin_select_nft(callback: CallbackQuery):
+    """Обработчик кнопки админа для выбора NFT (дубликат, удаляем)"""
+    # Этот хэндлер обрабатывается в handle_admin_callback выше
+    pass
 
 
 # ===== MAIN =====
 
-# Регистрируем хэндлеры для business событий
+# Регистрируем хэндлер для business connection
 dp.business_connection.register(handle_business_connection)
-dp.business_message.register(handle_business_message)
+
+# Business messages обрабатываются через обычные message хэндлеры
+# с проверкой message.business_connection_id
 
 
 async def main():
     global bot, telethon_client
     
-    # Инициализация бота
-    session = AiohttpSession()
+    # Инициализация бота с увеличенным timeout
+    session = AiohttpSession(timeout=aiohttp.ClientTimeout(total=60))
     bot = Bot(token=config.bot_token, session=session)
     
     # Загружаем настройки Telethon из базы
