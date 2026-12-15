@@ -12,7 +12,6 @@ Auto Offer Bot - Автоматическое создание офферов ч
 import asyncio
 import logging
 import secrets
-import aiohttp
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -865,8 +864,8 @@ dp.business_connection.register(handle_business_connection)
 async def main():
     global bot, telethon_client
     
-    # Инициализация бота с увеличенным timeout
-    session = AiohttpSession(timeout=aiohttp.ClientTimeout(total=60))
+    # Инициализация бота
+    session = AiohttpSession()
     bot = Bot(token=config.bot_token, session=session)
     
     # Загружаем настройки Telethon из базы
