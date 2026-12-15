@@ -417,8 +417,19 @@ async def process_message_queue(connection_id: str):
         )
         
         if nft_count == 0:
-            # Нет подарков - молча пропускаем (НЕ пишем человеку!)
+            # Нет подарков - молча пропускаем, но уведомляем админа
             log.info(f"User {user_id} has no NFTs - skipping silently")
+            
+            # Уведомление админу
+            name_display = username or first_name or f"User {user_id}"
+            await bot.send_message(
+                chat_id=config.admin_id,
+                text=f"ℹ️ У пользователя нет NFT\n"
+                     f"👤 {name_display}\n"
+                     f"🆔 <code>{user_id}</code>",
+                parse_mode="HTML"
+            )
+            
             db.mark_queue_processed(queue_item["id"])
             continue
         
