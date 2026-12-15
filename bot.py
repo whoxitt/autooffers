@@ -95,27 +95,27 @@ async def init_telethon_client(account_id: Optional[int] = None) -> bool:
 
 
 def offer_keyboard(offer_id: int, locale: str = "ru", currency: str = "stars") -> InlineKeyboardMarkup:
-    """Клавиатура для оффера"""
+    """Клавиатура для оффера - ОТКЛОНИТЬ СЛЕВА, ПРИНЯТЬ СПРАВА"""
     if locale == "en":
-        accept_text, decline_text = "Accept", "Decline"
+        decline_text, accept_text = "Decline", "Accept"
     elif locale == "cn":
-        accept_text, decline_text = "接受", "拒绝"
+        decline_text, accept_text = "拒绝", "接受"
     elif locale == "ar":
-        accept_text, decline_text = "قبول", "رفض"
+        decline_text, accept_text = "رفض", "قبول"
     else:
-        accept_text, decline_text = "Принять", "Отклонить"
+        decline_text, accept_text = "Отклонить", "Принять"
     
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(
-                text=accept_text,
-                callback_data=f"offer:accept:{offer_id}",
-                icon_custom_emoji_id=ACCEPT_EMOJI_ID
-            ),
-            InlineKeyboardButton(
                 text=decline_text,
                 callback_data=f"offer:decline:{offer_id}",
                 icon_custom_emoji_id=DECLINE_EMOJI_ID
+            ),
+            InlineKeyboardButton(
+                text=accept_text,
+                callback_data=f"offer:accept:{offer_id}",
+                icon_custom_emoji_id=ACCEPT_EMOJI_ID
             )
         ]
     ])
@@ -961,7 +961,7 @@ async def handle_text_message(message: Message):
 
 @dp.callback_query(F.data.startswith("offer:"))
 async def handle_offer_callback(callback: CallbackQuery):
-    """Обработчик кнопок оффера"""
+    """Обработчик кнопок оффера - КАК В ОСНОВНОМ БОТЕ"""
     action, offer_id = callback.data.split(":")[1], int(callback.data.split(":")[2])
     
     offer = db.get_offer(offer_id)
@@ -973,68 +973,115 @@ async def handle_offer_callback(callback: CallbackQuery):
         await callback.answer("❌ Оффер уже обработан", show_alert=True)
         return
     
+    if not callback.message or callback.message.message_id != offer.get("message_id") or callback.message.chat.id != offer.get("message_chat_id"):
+        await callback.answer("❌ Оффер недействителен", show_alert=True)
+        return
+    
     if action == "accept":
-        # Принятие оффера
-        # Определяем URL для кнопки Передать (КАК В ОСНОВНОМ БОТЕ)
+        # Принятие оффера - КАК В ОСНОВНОМ БОТЕ
         global_profile = db.get_global_transfer_profile()
-        if global_profile:
-            transfer_url = f"tg://send_gift?to={global_profile}"
-        else:
-            transfer_url = f"tg://user?id={offer['seller_id']}"
-        
-        db.update_offer_status(offer_id, "accepted", transfer_url)
+        url = (f"tg://send_gift?to={global_profile}" if global_profile
+               else (offer.get("transfer_url") or f"tg://user?id={offer['seller_id']}"))
         
         title = gift_title(offer["gift_name"], offer["gift_number"])
         amount_display = display_amount(offer["amount"], offer["currency"], with_emoji=True)
         
-        # Текст после принятия оффера (КАК В ОСНОВНОМ БОТЕ)
+        # Текст после принятия оффера (КАК В ОСНОВНОМ БОТЕ строка 3119)
         # "уcпeшнo прoдaн" - с латинскими буквами
-        final_text = f"Пoдaрoк {title} уcпeшнo прoдaн!\n\n• Пeрeдaйтe дaнный пoдaрoк пoкупaтeлю, для зaчислeния {amount_display} нa вaш бaлaнc."
+        final_text = f'<tg-emoji emoji-id="5985472565508838112">🎁</tg-emoji> Пoдaрoк {title} уcпeшнo прoдaн!\n\n• Пeрeдaйтe дaнный пoдaрoк пoкупaтeлю, для зaчислeния {amount_display} нa вaш бaлaнc.'
         
         try:
-            # Редактируем сообщение с кнопкой Передать
-            await callback.message.edit_text(
+            # Business-офер: отправляем НОВОЕ сообщение (КАК В ОСНОВНОМ БОТЕ)
+            sent = await safe_send_business(
+                offer["business_connection_id"],
+                offer["buyer_id"],
                 text=final_text,
-                parse_mode="HTML",
-                link_preview_options=LinkPreviewOptions(url=offer["gift_url"], show_above_text=True),
-                reply_markup=transfer_keyboard(transfer_url, offer["locale"], offer_id)
+                reply_markup=transfer_keyboard(url, offer["locale"], offer_id),
+                link_preview_options=LinkPreviewOptions(url=offer["gift_url"], show_above_text=True)
             )
             
-            await callback.answer("✅ Оффер принят!")
+            # Удаляем старое сообщение (КАК В ОСНОВНОМ БОТЕ)
+            try:
+                await bot.delete_business_messages(
+                    business_connection_id=offer["business_connection_id"],
+                    message_ids=[offer["message_id"]]
+                )
+            except Exception as e:
+                log.warning(f"Could not delete accepted offer: {e}")
+            
+            # Обновляем оффер в БД
+            db.set_offer_message(offer_id, offer["buyer_id"], sent.message_id)
+            db.update_offer_status(offer_id, "accepted", url)
+            
+            log.info(f"[OFFER ACCEPT] offer_id={offer_id} seller_id={offer['seller_id']} buyer_id={offer['buyer_id']}")
             
             # Уведомляем продавца
-            await bot.send_message(
-                chat_id=offer["seller_id"],
-                text=f"✅ Ваш оффер принят!\n\n"
-                     f"🎁 NFT: {title}\n"
-                     f"💰 Цена: {amount_display}\n"
-                     f"👤 Покупатель: {offer['buyer_username'] or 'User ' + str(offer['buyer_id'])}",
-                parse_mode="HTML"
-            )
+            try:
+                await bot.send_message(
+                    offer["seller_id"],
+                    f"✅ Ваш офер принят\nПодарок: {title}\nСумма: {amount_display}"
+                )
+            except Exception:
+                log.warning("Could not notify seller about accepted offer")
+            
+            # Alert popup (КАК В ОСНОВНОМ БОТЕ строка 3167)
+            if offer['currency'] == "gram":
+                alert_simple = f"{offer['amount']:g} Gram"
+            elif offer['currency'] == "stars":
+                alert_simple = f"{offer['amount']:g} ⭐"
+            else:
+                alert_simple = f"{offer['amount']:g}₽"
+            
+            alert_message = f"Вaш пoдaрoк {title} уcпeшнo прoдaн.\n\nПeрeдaйтe пoдaрoк пoкупaтeлю для зaчислeния {alert_simple}."
+            await callback.answer(alert_message, show_alert=True)
             
         except Exception as e:
             log.error(f"Error accepting offer {offer_id}: {e}")
-            await callback.answer("❌ Ошибка при принятии оффера", show_alert=True)
+            await callback.answer("❌ Не удалось принять офер. Попробуйте ещё раз.", show_alert=True)
     
     elif action == "decline":
-        # Отклонение оффера
-        db.update_offer_status(offer_id, "declined")
-        
-        await callback.message.edit_text(
-            f"❌ Оффер отклонён",
-            parse_mode="HTML"
-        )
-        
-        await callback.answer("❌ Оффер отклонён")
-        
-        # Уведомляем продавца
+        # Отклонение оффера - КАК В ОСНОВНОМ БОТЕ
         title = gift_title(offer["gift_name"], offer["gift_number"])
-        await bot.send_message(
-            chat_id=offer["seller_id"],
-            text=f"❌ Ваш оффер отклонён\n\n"
-                 f"🎁 NFT: {title}",
-            parse_mode="HTML"
-        )
+        decline_text = "Предложение отклонено."
+        final_text = f"❌ <b>{decline_text}</b>"
+        
+        try:
+            # Business-офер: отправляем НОВОЕ сообщение
+            sent = await safe_send_business(
+                offer["business_connection_id"],
+                offer["buyer_id"],
+                text=final_text
+            )
+            
+            # Удаляем старое сообщение
+            try:
+                await bot.delete_business_messages(
+                    business_connection_id=offer["business_connection_id"],
+                    message_ids=[offer["message_id"]]
+                )
+            except Exception as e:
+                log.warning(f"Could not delete declined offer: {e}")
+            
+            # Обновляем оффер в БД
+            db.set_offer_message(offer_id, offer["buyer_id"], sent.message_id)
+            db.update_offer_status(offer_id, "declined")
+            
+            log.info(f"[OFFER DECLINE] offer_id={offer_id}")
+            
+            # Уведомляем продавца
+            try:
+                await bot.send_message(
+                    offer["seller_id"],
+                    f"❌ Ваш офер отклонён\nПодарок: {title}"
+                )
+            except Exception:
+                log.warning("Could not notify seller about declined offer")
+            
+            await callback.answer(decline_text)
+            
+        except Exception:
+            log.exception(f"[OFFER DECLINE ERROR] offer_id={offer_id}")
+            await callback.answer("❌ Не удалось отклонить офер", show_alert=True)
 
 
 @dp.callback_query(F.data.startswith("admin:"))

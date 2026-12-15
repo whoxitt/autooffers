@@ -315,6 +315,10 @@ class Database:
                     SET message_chat_id = %s, message_id = %s
                     WHERE id = %s
                 """, (message_chat_id, message_id, offer_id))
+    
+    def set_offer_message(self, offer_id: int, message_chat_id: int, message_id: int):
+        """Обновить ID сообщения оффера (алиас для совместимости с основным ботом)"""
+        return self.update_offer_message(offer_id, message_chat_id, message_id)
 
     def get_offer(self, offer_id: int) -> Optional[Dict[str, Any]]:
         """Получить оффер по ID"""
