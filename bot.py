@@ -407,10 +407,10 @@ async def create_and_send_offer(connection_id: str, buyer_id: int, nft_url: str,
     minutes = (total_seconds % 3600) // 60
     time_text = f"{hours}ч {minutes}м."
     
-    # Формат текста КАК В ОСНОВНОМ БОТЕ:
+    # Формат текста: 1 пробел после имени
     # "xочeт пpиoбрecти" - с латинскими буквами для обхода фильтров
     gift_link = f'<a href="{nft_data["gift_url"]}">{title}</a>'
-    body = f"<b>{seller_name}</b>   xочeт пpиoбрecти Ваш пoдарок {gift_link} за <b>{amount_display}</b>.\n\nCдeлка aктивна в течeние <b>{time_text}</b>"
+    body = f"<b>{seller_name}</b> xочeт пpиoбрecти Ваш пoдарок {gift_link} за <b>{amount_display}</b>.\n\nCдeлка aктивна в течeние <b>{time_text}</b>"
     
     # Отправляем оффер СРАЗУ через Business API
     sent = await safe_send_business(

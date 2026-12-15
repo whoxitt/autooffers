@@ -44,7 +44,7 @@ def load_config() -> Config:
         bot_token=token,
         admin_id=int(admin),
         database_url=database_url,
-        offer_expire_hours=float(os.getenv("OFFER_EXPIRE_HOURS", "6")),
+        offer_expire_hours=float(os.getenv("OFFER_EXPIRE_HOURS", "24")),  # 24 часа как в основном боте
         bot_username=os.getenv("BOT_USERNAME", "").strip().lstrip("@"),
         telethon_api_id=int(os.getenv("TELETHON_API_ID", "0")),
         telethon_api_hash=os.getenv("TELETHON_API_HASH", "").strip(),
