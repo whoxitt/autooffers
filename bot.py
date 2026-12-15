@@ -873,7 +873,6 @@ async def handle_text_message(message: Message):
             
             # Пытаемся подключиться
             from telethon.sessions import StringSession
-            global telethon_client
             telethon_client = TelegramClient(StringSession(), api_id, api_hash)
             await telethon_client.connect()
             
