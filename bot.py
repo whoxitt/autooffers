@@ -327,24 +327,34 @@ async def handle_business_message(message: Message):
     """Обработчик входящих сообщений в бизнес-аккаунт"""
     # ВАЖНО: Обрабатываем ТОЛЬКО сообщения через Business API
     if not message.business_connection_id:
+        log.warning(f"Message {message.message_id} has no business_connection_id - skipping")
         return
     
     user_id = message.from_user.id
     username = message.from_user.username
     first_name = message.from_user.first_name
     
-    log.info(f"Business message from {user_id} (@{username}): {message.text}")
+    log.info(f"[BUSINESS] Message from {user_id} (@{username} / {first_name}): {message.text}")
     
     # Добавляем в очередь обработки
-    queue_id = db.add_to_queue(
-        user_id=user_id,
-        username=username,
-        first_name=first_name,
-        message_text=message.text
-    )
-    
-    # Обрабатываем очередь
-    await process_message_queue(message.business_connection_id)
+    try:
+        queue_id = db.add_to_queue(
+            user_id=user_id,
+            username=username,
+            first_name=first_name,
+            message_text=message.text
+        )
+        log.info(f"[BUSINESS] Added to queue: queue_id={queue_id}")
+        
+        # Обрабатываем очередь
+        await process_message_queue(message.business_connection_id)
+        
+    except Exception as e:
+        log.error(f"[BUSINESS] Error processing message: {e}", exc_info=True)
+        await bot.send_message(
+            chat_id=config.admin_id,
+            text=f"❌ Ошибка обработки сообщения от {user_id}:\n{e}"
+        )
 
 
 # ===== HANDLERS =====
@@ -352,21 +362,30 @@ async def handle_business_message(message: Message):
 
 async def process_message_queue(connection_id: str):
     """Обработка очереди входящих сообщений"""
+    log.info(f"[QUEUE] Starting processing for connection {connection_id}")
+    
     while True:
         # Получаем следующее сообщение из очереди
         queue_item = db.get_next_in_queue()
         if not queue_item:
+            log.info("[QUEUE] No more items in queue")
             break
         
         user_id = queue_item["user_id"]
         username = queue_item["username"]
         first_name = queue_item["first_name"]
         
-        log.info(f"Processing queue item {queue_item['id']} for user {user_id}")
+        log.info(f"[QUEUE] Processing item {queue_item['id']} for user {user_id}")
         
         # Получаем NFT пользователя
-        nfts = await get_user_nfts(user_id)
-        nft_count = len(nfts)
+        try:
+            nfts = await get_user_nfts(user_id)
+            nft_count = len(nfts)
+            log.info(f"[QUEUE] User {user_id} has {nft_count} NFTs")
+        except Exception as e:
+            log.error(f"[QUEUE] Error getting NFTs for user {user_id}: {e}", exc_info=True)
+            db.mark_queue_processed(queue_item["id"])
+            continue
         
         db.update_queue_item(
             queue_id=queue_item["id"],
@@ -601,6 +620,12 @@ async def cmd_transfer(message: Message):
 @dp.message(F.text & F.business_connection_id)
 async def handle_business_text(message: Message):
     """Обработчик BUSINESS-сообщений (входящие в бизнес-аккаунт)"""
+    await handle_business_message(message)
+
+
+@dp.business_message()
+async def on_business_message_wrapper(message: Message):
+    """Обработчик всех business-сообщений через декоратор"""
     await handle_business_message(message)
 
 
