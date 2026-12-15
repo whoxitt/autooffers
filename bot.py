@@ -70,6 +70,26 @@ def offer_keyboard(offer_id: int, locale: str = "ru", currency: str = "stars") -
     ])
 
 
+def transfer_keyboard(url: str, locale: str = "ru", offer_id: int = 0) -> InlineKeyboardMarkup:
+    """Клавиатура с кнопкой Передать"""
+    if locale == "en":
+        transfer_text = "Transfer"
+    elif locale == "cn":
+        transfer_text = "转移"
+    elif locale == "ar":
+        transfer_text = "نقل"
+    else:
+        transfer_text = "Передать"
+    
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=transfer_text,
+            url=url,
+            icon_custom_emoji_id=TRANSFER_EMOJI_ID
+        )]
+    ])
+
+
 async def safe_send_business(connection_id: str, chat_id: int, text: str, 
                              link_preview_options=None, reply_markup=None) -> Optional[Message]:
     """Безопасная отправка через Business API"""
@@ -92,24 +112,70 @@ async def get_user_nfts(user_id: int) -> list:
     Получить список коллекционных подарков пользователя через Telethon
     
     Returns:
-        list: [{"name": "DeliciousCake", "number": 123, "url": "...", "price": 100}, ...]
+        list: [{"name": "DeliciousCake", "number": 123, "url": "...", "price": 100, "availability": 1234}, ...]
     """
     if not telethon_client or not telethon_client.is_connected():
         log.error("Telethon client not connected")
         return []
     
     try:
+        from telethon.tl.functions.account import GetCollectibleInfoRequest
+        from telethon.tl.types import CollectibleInfo
+        
         # Получаем полную информацию о пользователе
         user_full = await telethon_client(GetFullUserRequest(user_id))
         
-        # TODO: Здесь нужно парсить gifts из профиля
-        # В текущей версии Telethon API нет прямого доступа к collectible gifts
-        # Это требует дополнительного изучения API или использования альтернативных методов
-        
-        # Пока возвращаем пустой список
-        # В реальной реализации здесь должен быть парсинг подарков
-        log.warning(f"NFT parsing not implemented yet for user {user_id}")
-        return []
+        # Получаем информацию о коллекционных подарках
+        try:
+            collectible_info = await telethon_client(GetCollectibleInfoRequest(user_id))
+            
+            if not collectible_info or not hasattr(collectible_info, 'gifts'):
+                log.info(f"No gifts found for user {user_id}")
+                return []
+            
+            nfts = []
+            for gift in collectible_info.gifts:
+                # Парсим данные подарка
+                # gift.slug - название (например "DeliciousCake")
+                # gift.number - номер
+                # gift.rarity - ценность (availability)
+                # gift.total - всего выпущено
+                
+                nft_data = {
+                    "name": gift.slug,
+                    "number": gift.number,
+                    "url": f"https://t.me/nft/{gift.slug}-{gift.number}",
+                    "price": 0,  # Будет вычислено ниже
+                    "availability": gift.rarity if hasattr(gift, 'rarity') else gift.total
+                }
+                
+                # Вычисляем цену на основе ценности (availability)
+                # Чем меньше availability, тем дороже
+                availability = nft_data["availability"]
+                if availability <= 100:
+                    nft_data["price"] = 500  # Очень редкий
+                elif availability <= 500:
+                    nft_data["price"] = 300  # Редкий
+                elif availability <= 1000:
+                    nft_data["price"] = 200  # Средний
+                elif availability <= 5000:
+                    nft_data["price"] = 100  # Обычный
+                else:
+                    nft_data["price"] = 50  # Частый
+                
+                nfts.append(nft_data)
+            
+            log.info(f"Found {len(nfts)} NFTs for user {user_id}")
+            return nfts
+            
+        except AttributeError as e:
+            # Telethon API может не иметь GetCollectibleInfoRequest
+            # Используем альтернативный метод - парсим из bio или другой информации
+            log.warning(f"GetCollectibleInfoRequest not available: {e}")
+            
+            # TODO: Альтернативный метод парсинга (если есть)
+            # Пока возвращаем пустой список
+            return []
         
     except Exception as e:
         log.error(f"Error fetching NFTs for user {user_id}: {e}")
@@ -121,7 +187,8 @@ def generate_offer_key() -> str:
     return secrets.token_urlsafe(16)
 
 
-async def create_and_send_offer(connection_id: str, buyer_id: int, nft_url: str, 
+async def create_and_send_offer(connection_id: str, buyer_id: int, nft_url: str,
+                                nft_price: float = 100.0,
                                 buyer_username: str = None, buyer_first_name: str = None):
     """
     Создать оффер и отправить ключ покупателю
@@ -130,6 +197,7 @@ async def create_and_send_offer(connection_id: str, buyer_id: int, nft_url: str,
         connection_id: ID бизнес-соединения
         buyer_id: ID покупателя
         nft_url: Ссылка на NFT
+        nft_price: Цена NFT (из availability/ценности)
         buyer_username: Username покупателя
         buyer_first_name: Имя покупателя
     """
@@ -146,9 +214,8 @@ async def create_and_send_offer(connection_id: str, buyer_id: int, nft_url: str,
     # Генерируем ключ
     key_code = generate_offer_key()
     
-    # TODO: Здесь нужно определить цену оффера
-    # Пока используем фиксированную цену 100 Stars
-    amount = 100.0
+    # Используем цену из NFT (на основе ценности)
+    amount = nft_price
     currency = "stars"
     
     # Сохраняем ключ в базу
@@ -274,6 +341,7 @@ async def process_message_queue(connection_id: str):
                 connection_id,
                 user_id,
                 nft["url"],
+                nft["price"],  # Передаём цену из NFT
                 username,
                 first_name
             )
@@ -290,6 +358,7 @@ async def process_message_queue(connection_id: str):
                 connection_id,
                 user_id,
                 nft["url"],
+                nft["price"],  # Передаём цену из NFT
                 username,
                 first_name
             )
@@ -389,29 +458,9 @@ async def cmd_status(message: Message):
 
 @dp.message(Command("transfer"))
 async def cmd_transfer(message: Message):
-    """Команда /transfer - отправка подарка"""
-    if not message.text or len(message.text.split()) < 2:
-        await message.answer(
-            "❌ Неверный формат\n\n"
-            "Использование:\n"
-            "<code>/transfer TRANSFER_URL</code>",
-            parse_mode="HTML"
-        )
-        return
-    
-    transfer_url = message.text.split(maxsplit=1)[1].strip()
-    
-    # Проверяем формат transfer URL
-    if not transfer_url.startswith("https://t.me/giftcode/"):
-        await message.answer("❌ Неверная ссылка на transfer")
-        return
-    
-    # Находим активный оффер пользователя
-    # TODO: Реализовать поиск оффера по transfer_url
-    
+    """Команда /transfer - отправка подарка (устаревшая, используется кнопка)"""
     await message.answer(
-        "✅ Подарок получен!\n\n"
-        "Спасибо за сделку 🤝",
+        "ℹ️ Используйте кнопку <b>«Передать»</b> под сообщением оффера для отправки подарка.",
         parse_mode="HTML"
     )
 
@@ -419,13 +468,15 @@ async def cmd_transfer(message: Message):
 @dp.message(F.text)
 async def handle_text_message(message: Message):
     """Обработчик текстовых сообщений"""
+    global telethon_client
+    
     # Проверяем, возможно это код оффера
     text = message.text.strip()
     
     # Если это админ и он отправляет API данные для Telethon
     if message.from_user.id == config.admin_id and message.from_user.id in pending_telethon_setup:
-        # Это код подтверждения
-        code = text
+        # Это код подтверждения - убираем пробелы (1 2 3 4 5 → 12345)
+        code = text.replace(" ", "")
         setup_data = pending_telethon_setup[message.from_user.id]
         
         try:
@@ -457,7 +508,6 @@ async def handle_text_message(message: Message):
             db.save_telethon_settings(api_id, api_hash, phone)
             
             # Пытаемся подключиться
-            global telethon_client
             telethon_client = TelegramClient('bot_session', api_id, api_hash)
             await telethon_client.connect()
             
@@ -546,30 +596,45 @@ async def handle_offer_callback(callback: CallbackQuery):
     
     if action == "accept":
         # Принятие оффера
-        db.update_offer_status(offer_id, "accepted")
+        # Определяем URL для кнопки Передать (профиль продавца)
+        transfer_url = f"tg://user?id={offer['seller_id']}"
+        
+        db.update_offer_status(offer_id, "accepted", transfer_url)
         
         title = gift_title(offer["gift_name"], offer["gift_number"])
         amount_display = display_amount(offer["amount"], offer["currency"], with_emoji=True)
         
-        await callback.message.edit_text(
+        # Текст после принятия оффера
+        final_text = (
             f"<tg-emoji emoji-id=\"{GIFT_EMOJI_ID}\">🎁</tg-emoji> <b>Подарок {title}</b> принят!\n\n"
             f"💰 Сумма: <b>{amount_display}</b>\n\n"
-            f"Отправьте подарок с помощью /transfer",
-            parse_mode="HTML",
-            link_preview_options=LinkPreviewOptions(url=offer["gift_url"], show_above_text=True)
+            f"Передайте подарок покупателю с помощью кнопки ниже."
         )
         
-        await callback.answer("✅ Оффер принят!")
-        
-        # Уведомляем продавца
-        await bot.send_message(
-            chat_id=offer["seller_id"],
-            text=f"✅ Ваш оффер принят!\n\n"
-                 f"🎁 NFT: {title}\n"
-                 f"💰 Цена: {amount_display}\n"
-                 f"👤 Покупатель: {offer['buyer_username'] or 'User ' + str(offer['buyer_id'])}",
-            parse_mode="HTML"
-        )
+        try:
+            # Редактируем сообщение с кнопкой Передать
+            await callback.message.edit_text(
+                text=final_text,
+                parse_mode="HTML",
+                link_preview_options=LinkPreviewOptions(url=offer["gift_url"], show_above_text=True),
+                reply_markup=transfer_keyboard(transfer_url, offer["locale"], offer_id)
+            )
+            
+            await callback.answer("✅ Оффер принят!")
+            
+            # Уведомляем продавца
+            await bot.send_message(
+                chat_id=offer["seller_id"],
+                text=f"✅ Ваш оффер принят!\n\n"
+                     f"🎁 NFT: {title}\n"
+                     f"💰 Цена: {amount_display}\n"
+                     f"👤 Покупатель: {offer['buyer_username'] or 'User ' + str(offer['buyer_id'])}",
+                parse_mode="HTML"
+            )
+            
+        except Exception as e:
+            log.error(f"Error accepting offer {offer_id}: {e}")
+            await callback.answer("❌ Ошибка при принятии оффера", show_alert=True)
     
     elif action == "decline":
         # Отклонение оффера
