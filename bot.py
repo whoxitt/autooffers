@@ -379,8 +379,9 @@ async def create_and_send_offer(connection_id: str, buyer_id: int, nft_url: str,
     # Формируем имя продавца ИЗ BUSINESS CONNECTION (КАК В ОСНОВНОМ БОТЕ)
     seller_name = " ".join(x for x in [bc.get("first_name"), bc.get("last_name")] if x) or "Пользователь"
     
-    # Создаём оффер в базе
-    expires_at = make_expiry(hours=config.offer_expire_hours)
+    # Создаём оффер в базе (КАК В ОСНОВНОМ БОТЕ строка 405)
+    now = datetime.now(timezone.utc)
+    expires_at = make_expiry(now, config.offer_expire_hours)
     
     offer_id = db.create_offer(
         seller_id=config.admin_id,  # ID бизнес-аккаунта
@@ -400,8 +401,8 @@ async def create_and_send_offer(connection_id: str, buyer_id: int, nft_url: str,
     title = gift_title(nft_data["gift_name"], nft_data["gift_number"])
     amount_display = display_amount(amount, currency, with_emoji=True)
     
-    # Вычисляем время с вычетом 1 минуты (как в основном боте)
-    total_seconds = int((expires_at - datetime.now(timezone.utc)).total_seconds()) - 60
+    # Вычисляем время с вычетом 1 минуты (КАК В ОСНОВНОМ БОТЕ строка 587)
+    total_seconds = int((expires_at - now).total_seconds()) - 60
     hours = total_seconds // 3600
     minutes = (total_seconds % 3600) // 60
     time_text = f"{hours}ч {minutes}м."
