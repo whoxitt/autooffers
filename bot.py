@@ -674,7 +674,8 @@ async def handle_text_message(message: Message):
             await telethon_client.sign_in(setup_data["phone"], code)
             
             # Сохраняем session string
-            session_string = telethon_client.session.save()
+            from telethon.sessions import StringSession
+            session_string = StringSession.save(telethon_client.session)
             db.update_telethon_session(session_string)
             
             del pending_telethon_setup[message.from_user.id]
@@ -699,7 +700,8 @@ async def handle_text_message(message: Message):
             db.save_telethon_settings(api_id, api_hash, phone)
             
             # Пытаемся подключиться
-            telethon_client = TelegramClient('bot_session', api_id, api_hash)
+            from telethon.sessions import StringSession
+            telethon_client = TelegramClient(StringSession(), api_id, api_hash)
             await telethon_client.connect()
             
             if not await telethon_client.is_user_authorized():
@@ -715,6 +717,9 @@ async def handle_text_message(message: Message):
                     parse_mode="HTML"
                 )
             else:
+                # Уже авторизован - сохраняем session
+                session_string = StringSession.save(telethon_client.session)
+                db.update_telethon_session(session_string)
                 await message.answer("✅ Telethon аккаунт успешно подключён!")
             
             return
@@ -919,15 +924,21 @@ async def main():
     telethon_settings = db.get_telethon_settings()
     if telethon_settings and telethon_settings["is_active"]:
         try:
+            # Создаём StringSession если есть сохранённая сессия
+            from telethon.sessions import StringSession
+            
+            session_string = telethon_settings.get("session_string")
+            if session_string:
+                session = StringSession(session_string)
+            else:
+                session = 'bot_session'
+            
             telethon_client = TelegramClient(
-                'bot_session',
+                session,
                 telethon_settings["api_id"],
                 telethon_settings["api_hash"]
             )
             await telethon_client.connect()
-            
-            if telethon_settings["session_string"]:
-                telethon_client.session.load(telethon_settings["session_string"])
             
             if await telethon_client.is_user_authorized():
                 log.info("Telethon client connected and authorized")
