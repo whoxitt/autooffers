@@ -158,11 +158,35 @@ class Database:
         """Сохранить настройки Telethon (создаёт новый аккаунт)"""
         with self.connect() as con:
             with con.cursor() as cur:
+                # Проверяем есть ли колонка name
                 cur.execute("""
-                    INSERT INTO telethon_settings (api_id, api_hash, phone, session_string, is_active, name, updated_at)
-                    VALUES (%s, %s, %s, %s, TRUE, %s, NOW())
-                    RETURNING id
-                """, (api_id, api_hash, phone, session_string, name or phone))
+                    SELECT column_name 
+                    FROM information_schema.columns 
+                    WHERE table_name='telethon_settings' AND column_name='name'
+                """)
+                has_name_column = cur.fetchone() is not None
+                
+                if has_name_column:
+                    cur.execute("""
+                        INSERT INTO telethon_settings (api_id, api_hash, phone, session_string, is_active, name, updated_at)
+                        VALUES (%s, %s, %s, %s, TRUE, %s, NOW())
+                        RETURNING id
+                    """, (api_id, api_hash, phone, session_string, name or phone))
+                else:
+                    # Старая структура - используем id=1 (single row)
+                    cur.execute("""
+                        INSERT INTO telethon_settings (id, api_id, api_hash, phone, session_string, is_active, updated_at)
+                        VALUES (1, %s, %s, %s, %s, TRUE, NOW())
+                        ON CONFLICT (id) DO UPDATE SET
+                            api_id = EXCLUDED.api_id,
+                            api_hash = EXCLUDED.api_hash,
+                            phone = EXCLUDED.phone,
+                            session_string = COALESCE(EXCLUDED.session_string, telethon_settings.session_string),
+                            is_active = TRUE,
+                            updated_at = NOW()
+                        RETURNING id
+                    """, (api_id, api_hash, phone, session_string))
+                
                 return cur.fetchone()["id"]
 
     def get_telethon_settings(self, account_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
@@ -184,11 +208,27 @@ class Database:
         """Получить все Telethon аккаунты"""
         with self.connect() as con:
             with con.cursor() as cur:
+                # Проверяем есть ли колонка name (для совместимости со старой структурой)
                 cur.execute("""
-                    SELECT id, phone, name, is_active, created_at, updated_at
-                    FROM telethon_settings 
-                    ORDER BY created_at ASC
+                    SELECT column_name 
+                    FROM information_schema.columns 
+                    WHERE table_name='telethon_settings' AND column_name='name'
                 """)
+                has_name_column = cur.fetchone() is not None
+                
+                if has_name_column:
+                    cur.execute("""
+                        SELECT id, phone, name, is_active, created_at, updated_at
+                        FROM telethon_settings 
+                        ORDER BY created_at ASC
+                    """)
+                else:
+                    # Старая структура без колонки name
+                    cur.execute("""
+                        SELECT id, phone, phone as name, is_active, created_at, updated_at
+                        FROM telethon_settings 
+                        ORDER BY created_at ASC
+                    """)
                 return cur.fetchall()
 
     def toggle_telethon_account(self, account_id: int, is_active: bool):
