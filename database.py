@@ -108,18 +108,20 @@ class Database:
             "CREATE INDEX IF NOT EXISTS idx_offers_buyer ON gift_offers(buyer_id)",
             "CREATE INDEX IF NOT EXISTS idx_keys_used ON offer_keys(used)",
             
-            # Таблица настроек Telethon
+            # Таблица настроек Telethon - ИЗМЕНЕНА: поддержка нескольких аккаунтов
             """CREATE TABLE IF NOT EXISTS telethon_settings (
-                id INTEGER PRIMARY KEY DEFAULT 1,
-                api_id INTEGER,
-                api_hash TEXT,
-                phone TEXT,
+                id BIGSERIAL PRIMARY KEY,
+                api_id INTEGER NOT NULL,
+                api_hash TEXT NOT NULL,
+                phone TEXT NOT NULL,
                 session_string TEXT,
-                is_active BOOLEAN DEFAULT FALSE,
+                is_active BOOLEAN DEFAULT TRUE,
+                name TEXT,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                CONSTRAINT single_row CHECK (id = 1)
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )""",
+            
+            "CREATE INDEX IF NOT EXISTS idx_telethon_active ON telethon_settings(is_active)",
             
             # Таблица очереди обработки входящих сообщений
             """CREATE TABLE IF NOT EXISTS message_queue (
@@ -151,38 +153,78 @@ class Database:
                     cur.execute(stmt)
 
     # === Telethon Settings ===
-    def save_telethon_settings(self, api_id: int, api_hash: str, phone: str, session_string: Optional[str] = None):
-        """Сохранить настройки Telethon"""
+    def save_telethon_settings(self, api_id: int, api_hash: str, phone: str, 
+                              session_string: Optional[str] = None, name: Optional[str] = None) -> int:
+        """Сохранить настройки Telethon (создаёт новый аккаунт)"""
         with self.connect() as con:
             with con.cursor() as cur:
                 cur.execute("""
-                    INSERT INTO telethon_settings (id, api_id, api_hash, phone, session_string, is_active, updated_at)
-                    VALUES (1, %s, %s, %s, %s, TRUE, NOW())
-                    ON CONFLICT (id) DO UPDATE SET
-                        api_id = EXCLUDED.api_id,
-                        api_hash = EXCLUDED.api_hash,
-                        phone = EXCLUDED.phone,
-                        session_string = COALESCE(EXCLUDED.session_string, telethon_settings.session_string),
-                        is_active = TRUE,
-                        updated_at = NOW()
-                """, (api_id, api_hash, phone, session_string))
+                    INSERT INTO telethon_settings (api_id, api_hash, phone, session_string, is_active, name, updated_at)
+                    VALUES (%s, %s, %s, %s, TRUE, %s, NOW())
+                    RETURNING id
+                """, (api_id, api_hash, phone, session_string, name or phone))
+                return cur.fetchone()["id"]
 
-    def get_telethon_settings(self) -> Optional[Dict[str, Any]]:
-        """Получить настройки Telethon"""
+    def get_telethon_settings(self, account_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """Получить настройки Telethon (первый активный или конкретный по ID)"""
         with self.connect() as con:
             with con.cursor() as cur:
-                cur.execute("SELECT * FROM telethon_settings WHERE id = 1")
+                if account_id:
+                    cur.execute("SELECT * FROM telethon_settings WHERE id = %s", (account_id,))
+                else:
+                    cur.execute("""
+                        SELECT * FROM telethon_settings 
+                        WHERE is_active = TRUE 
+                        ORDER BY created_at ASC 
+                        LIMIT 1
+                    """)
                 return cur.fetchone()
 
-    def update_telethon_session(self, session_string: str):
-        """Обновить session string после авторизации"""
+    def get_all_telethon_accounts(self) -> list:
+        """Получить все Telethon аккаунты"""
+        with self.connect() as con:
+            with con.cursor() as cur:
+                cur.execute("""
+                    SELECT id, phone, name, is_active, created_at, updated_at
+                    FROM telethon_settings 
+                    ORDER BY created_at ASC
+                """)
+                return cur.fetchall()
+
+    def toggle_telethon_account(self, account_id: int, is_active: bool):
+        """Включить/выключить Telethon аккаунт"""
         with self.connect() as con:
             with con.cursor() as cur:
                 cur.execute("""
                     UPDATE telethon_settings 
-                    SET session_string = %s, is_active = TRUE, updated_at = NOW()
-                    WHERE id = 1
-                """, (session_string,))
+                    SET is_active = %s, updated_at = NOW()
+                    WHERE id = %s
+                """, (is_active, account_id))
+
+    def delete_telethon_account(self, account_id: int):
+        """Удалить Telethon аккаунт"""
+        with self.connect() as con:
+            with con.cursor() as cur:
+                cur.execute("DELETE FROM telethon_settings WHERE id = %s", (account_id,))
+
+    def update_telethon_session(self, session_string: str, account_id: Optional[int] = None):
+        """Обновить session string после авторизации"""
+        with self.connect() as con:
+            with con.cursor() as cur:
+                if account_id:
+                    cur.execute("""
+                        UPDATE telethon_settings 
+                        SET session_string = %s, is_active = TRUE, updated_at = NOW()
+                        WHERE id = %s
+                    """, (session_string, account_id))
+                else:
+                    cur.execute("""
+                        UPDATE telethon_settings 
+                        SET session_string = %s, is_active = TRUE, updated_at = NOW()
+                        WHERE is_active = TRUE
+                        ORDER BY created_at ASC
+                        LIMIT 1
+                    """, (session_string,))
 
     # === Business Connections ===
     def save_business_connection(self, connection_id: str, user_id: int, username: str = None, 

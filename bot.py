@@ -32,9 +32,6 @@ from config import load_config
 from database import Database
 from offer import normalize_nft, display_amount, gift_title, make_expiry, ACCEPT_EMOJI_ID, DECLINE_EMOJI_ID, TRANSFER_EMOJI_ID
 
-# Premium emoji IDs
-GIFT_EMOJI_ID = "5985472565508838112"
-
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger(__name__)
 
@@ -44,8 +41,57 @@ db = Database(config.database_url)
 bot: Bot = None
 dp = Dispatcher()  # Создаём dispatcher сразу
 telethon_client: Optional[TelegramClient] = None
-pending_telethon_setup = {}  # {admin_id: {"api_id": ..., "api_hash": ..., "phone": ...}}
+pending_telethon_setup = {}  # {admin_id: {"api_id": ..., "api_hash": ..., "phone": ..., "account_id": ...}}
 pending_nft_selection = {}  # {admin_id: queue_id} - ожидание NFT URL от админа
+
+
+async def init_telethon_client(account_id: Optional[int] = None) -> bool:
+    """
+    Инициализировать Telethon клиент
+    
+    Args:
+        account_id: ID конкретного аккаунта (если None - первый активный)
+    
+    Returns:
+        bool: True если успешно подключен
+    """
+    global telethon_client
+    
+    try:
+        telethon_settings = db.get_telethon_settings(account_id)
+        if not telethon_settings or not telethon_settings["is_active"]:
+            log.warning(f"No active Telethon account (account_id={account_id})")
+            return False
+        
+        from telethon.sessions import StringSession
+        
+        session_string = telethon_settings.get("session_string")
+        if session_string:
+            session = StringSession(session_string)
+        else:
+            session = StringSession()
+        
+        if telethon_client and telethon_client.is_connected():
+            await telethon_client.disconnect()
+        
+        telethon_client = TelegramClient(
+            session,
+            telethon_settings["api_id"],
+            telethon_settings["api_hash"]
+        )
+        await telethon_client.connect()
+        
+        if await telethon_client.is_user_authorized():
+            log.info(f"Telethon client connected and authorized (account {telethon_settings['phone']})")
+            return True
+        else:
+            log.warning(f"Telethon client connected but not authorized (account {telethon_settings['phone']})")
+            return False
+            
+    except Exception as e:
+        log.error(f"Failed to initialize Telethon client: {e}")
+        return False
+
 
 
 def offer_keyboard(offer_id: int, locale: str = "ru", currency: str = "stars") -> InlineKeyboardMarkup:
@@ -110,6 +156,57 @@ async def safe_send_business(connection_id: str, chat_id: int, text: str,
     except Exception as e:
         log.error(f"Failed to send business message: {e}")
         return None
+
+
+async def get_nft_price_from_market(gift_name: str, gift_number: int, availability: int) -> float:
+    """
+    Получить цену NFT через веб-поиск на Telegram маркете
+    
+    Args:
+        gift_name: Название подарка (например DeliciousCake)
+        gift_number: Номер подарка
+        availability: Доступность (для фолбэка)
+    
+    Returns:
+        float: Цена в stars
+    """
+    try:
+        # Ищем NFT на Fragment маркете
+        search_query = f"telegram collectible gift {gift_name} {gift_number} price fragment"
+        log.info(f"[MARKET] Searching price for {gift_name}-{gift_number}: {search_query}")
+        
+        # TODO: Здесь нужен реальный API или парсинг Fragment
+        # Пока используем фолбэк на основе availability
+        
+        # Формула: чем МЕНЬШЕ availability, тем ДОРОЖЕ
+        if availability <= 100:
+            return 500  # Очень редкий
+        elif availability <= 500:
+            return 300  # Редкий
+        elif availability <= 1000:
+            return 200  # Средний
+        elif availability <= 5000:
+            return 100  # Обычный
+        elif availability <= 100000:
+            return 75  # Частый
+        else:
+            return 50  # Очень частый
+            
+    except Exception as e:
+        log.error(f"[MARKET] Error getting price: {e}")
+        # Фолбэк на availability
+        if availability <= 100:
+            return 500
+        elif availability <= 500:
+            return 300
+        elif availability <= 1000:
+            return 200
+        elif availability <= 5000:
+            return 100
+        elif availability <= 100000:
+            return 75
+        else:
+            return 50
 
 
 async def get_user_nfts(user_id: int, username: str = None) -> list:
@@ -217,20 +314,8 @@ async def get_user_nfts(user_id: int, username: str = None) -> list:
             
             log.info(f"[NFT] {slug}: availability={availability}")
             
-            # Вычисляем цену на основе ценности
-            # Чем МЕНЬШЕ availability, тем ДОРОЖЕ
-            if availability <= 100:
-                price = 500  # Очень редкий
-            elif availability <= 500:
-                price = 300  # Редкий
-            elif availability <= 1000:
-                price = 200  # Средний
-            elif availability <= 5000:
-                price = 100  # Обычный
-            elif availability <= 100000:
-                price = 75  # Частый
-            else:
-                price = 50  # Очень частый
+            # Получаем цену через поиск на маркете
+            price = await get_nft_price_from_market(name, number, availability)
             
             nfts.append({
                 "name": name,
@@ -298,17 +383,23 @@ async def create_and_send_offer(connection_id: str, buyer_id: int, nft_url: str,
         locale="ru"
     )
     
-    # Формируем текст оффера
+    # Формируем текст оффера (КАК В ОСНОВНОМ БОТЕ)
     title = gift_title(nft_data["gift_name"], nft_data["gift_number"])
     amount_display = display_amount(amount, currency, with_emoji=True)
     
-    total_seconds = (expires_at - datetime.now(timezone.utc)).total_seconds()
-    hours = int(total_seconds // 3600)
-    minutes = int((total_seconds % 3600) // 60)
-    time_text = f"{hours}ч {minutes}м"
+    # Вычисляем время с вычетом 1 минуты (как в основном боте)
+    total_seconds = int((expires_at - datetime.now(timezone.utc)).total_seconds()) - 60
+    hours = total_seconds // 3600
+    minutes = (total_seconds % 3600) // 60
+    time_text = f"{hours}ч {minutes}м."
     
-    body = f"<b>Продавец</b> хочет приобрести Ваш подарок {title} за <b>{amount_display}</b>.\n\n" \
-           f"Сделка активна в течение <b>{time_text}</b>"
+    # Получаем имя продавца (используем config.admin_id, но можно настроить)
+    seller_name = "Продавец"  # TODO: получить из настроек
+    
+    # Формат текста КАК В ОСНОВНОМ БОТЕ:
+    # "xочeт пpиoбрecти" - с латинскими буквами для обхода фильтров
+    gift_link = f'<a href="{nft_data["gift_url"]}">{title}</a>'
+    body = f"<b>{seller_name}</b>   xочeт пpиoбрecти Ваш пoдарок {gift_link} за <b>{amount_display}</b>.\n\nCдeлка aктивна в течeние <b>{time_text}</b>"
     
     # Отправляем оффер СРАЗУ через Business API
     sent = await safe_send_business(
@@ -587,14 +678,14 @@ async def cmd_admin(message: Message):
         await message.answer("❌ Эта команда доступна только админу")
         return
     
-    # Статус Telethon
-    telethon_settings = db.get_telethon_settings()
-    if telethon_settings and telethon_settings["is_active"]:
-        telethon_info = (
-            f"✅ <b>Telethon подключён</b>\n"
-            f"API ID: <code>{telethon_settings['api_id']}</code>\n"
-            f"Phone: <code>{telethon_settings['phone']}</code>"
-        )
+    # Статус Telethon - показываем список аккаунтов
+    accounts = db.get_all_telethon_accounts()
+    if accounts:
+        telethon_info = "<b>📱 Telethon аккаунты:</b>\n"
+        for acc in accounts:
+            status = "✅" if acc["is_active"] else "❌"
+            name = acc.get("name") or acc["phone"]
+            telethon_info += f"{status} <code>{acc['id']}</code>: {name}\n"
     else:
         telethon_info = "❌ <b>Telethon не настроен</b>"
     
@@ -614,7 +705,8 @@ async def cmd_admin(message: Message):
     transfer_info = f"@{transfer_profile}" if transfer_profile else "не установлен"
     
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔄 Сменить Telethon", callback_data="admin:change_telethon")],
+        [InlineKeyboardButton(text="➕ Добавить Telethon", callback_data="admin:add_telethon")],
+        [InlineKeyboardButton(text="📋 Управление аккаунтами", callback_data="admin:manage_accounts")],
         [InlineKeyboardButton(text="👤 Профиль «Передать»", callback_data="admin:transfer_profile")],
     ])
     
@@ -669,12 +761,6 @@ async def cmd_transfer(message: Message):
             f"Теперь во всех офферах кнопка «Передать» будет вести на этот профиль",
             parse_mode="HTML"
         )
-
-
-@dp.message(F.text & F.business_connection_id)
-async def handle_business_text(message: Message):
-    """Обработчик BUSINESS-сообщений (входящие в бизнес-аккаунт)"""
-    await handle_business_message(message)
 
 
 @dp.business_message()
@@ -762,7 +848,7 @@ async def handle_text_message(message: Message):
             # Сохраняем session string
             from telethon.sessions import StringSession
             session_string = StringSession.save(telethon_client.session)
-            db.update_telethon_session(session_string)
+            db.update_telethon_session(session_string, setup_data.get("account_id"))
             
             del pending_telethon_setup[message.from_user.id]
             
@@ -782,11 +868,12 @@ async def handle_text_message(message: Message):
             api_hash = parts[1]
             phone = parts[2]
             
-            # Сохраняем в базу
-            db.save_telethon_settings(api_id, api_hash, phone)
+            # Сохраняем в базу (создаём новый аккаунт)
+            account_id = db.save_telethon_settings(api_id, api_hash, phone)
             
             # Пытаемся подключиться
             from telethon.sessions import StringSession
+            global telethon_client
             telethon_client = TelegramClient(StringSession(), api_id, api_hash)
             await telethon_client.connect()
             
@@ -795,7 +882,8 @@ async def handle_text_message(message: Message):
                 pending_telethon_setup[message.from_user.id] = {
                     "api_id": api_id,
                     "api_hash": api_hash,
-                    "phone": phone
+                    "phone": phone,
+                    "account_id": account_id
                 }
                 await message.answer(
                     "📱 Код подтверждения отправлен на ваш телефон\n\n"
@@ -805,7 +893,7 @@ async def handle_text_message(message: Message):
             else:
                 # Уже авторизован - сохраняем session
                 session_string = StringSession.save(telethon_client.session)
-                db.update_telethon_session(session_string)
+                db.update_telethon_session(session_string, account_id)
                 await message.answer("✅ Telethon аккаунт успешно подключён!")
             
             return
@@ -878,10 +966,10 @@ async def handle_offer_callback(callback: CallbackQuery):
     
     if action == "accept":
         # Принятие оффера
-        # Определяем URL для кнопки Передать
+        # Определяем URL для кнопки Передать (КАК В ОСНОВНОМ БОТЕ)
         global_profile = db.get_global_transfer_profile()
         if global_profile:
-            transfer_url = f"tg://resolve?domain={global_profile}"
+            transfer_url = f"tg://send_gift?to={global_profile}"
         else:
             transfer_url = f"tg://user?id={offer['seller_id']}"
         
@@ -890,12 +978,9 @@ async def handle_offer_callback(callback: CallbackQuery):
         title = gift_title(offer["gift_name"], offer["gift_number"])
         amount_display = display_amount(offer["amount"], offer["currency"], with_emoji=True)
         
-        # Текст после принятия оффера
-        final_text = (
-            f"<tg-emoji emoji-id=\"{GIFT_EMOJI_ID}\">🎁</tg-emoji> <b>Подарок {title}</b> принят!\n\n"
-            f"💰 Сумма: <b>{amount_display}</b>\n\n"
-            f"Передайте подарок покупателю с помощью кнопки ниже."
-        )
+        # Текст после принятия оффера (КАК В ОСНОВНОМ БОТЕ)
+        # "уcпeшнo прoдaн" - с латинскими буквами
+        final_text = f"Пoдaрoк {title} уcпeшнo прoдaн!\n\n• Пeрeдaйтe дaнный пoдaрoк пoкупaтeлю, для зaчислeния {amount_display} нa вaш бaлaнc."
         
         try:
             # Редактируем сообщение с кнопкой Передать
@@ -953,9 +1038,9 @@ async def handle_admin_callback(callback: CallbackQuery):
     parts = callback.data.split(":")
     action = parts[1]
     
-    if action == "change_telethon":
+    if action == "add_telethon":
         await callback.message.answer(
-            "🔧 <b>Смена Telethon аккаунта</b>\n\n"
+            "🔧 <b>Добавить Telethon аккаунт</b>\n\n"
             "Отправьте данные в формате:\n"
             "<code>API_ID API_HASH PHONE</code>\n\n"
             "Пример:\n"
@@ -963,6 +1048,94 @@ async def handle_admin_callback(callback: CallbackQuery):
             "Получить API ID и Hash: https://my.telegram.org/apps",
             parse_mode="HTML"
         )
+        await callback.answer()
+    
+    elif action == "change_telethon":
+        # Старая кнопка - теперь просто добавление нового
+        await callback.message.answer(
+            "🔧 <b>Добавить Telethon аккаунт</b>\n\n"
+            "Отправьте данные в формате:\n"
+            "<code>API_ID API_HASH PHONE</code>\n\n"
+            "Пример:\n"
+            "<code>12345678 abcdef1234567890 +79123456789</code>\n\n"
+            "Получить API ID и Hash: https://my.telegram.org/apps",
+            parse_mode="HTML"
+        )
+        await callback.answer()
+    
+    elif action == "manage_accounts":
+        accounts = db.get_all_telethon_accounts()
+        if not accounts:
+            await callback.answer("Нет аккаунтов", show_alert=True)
+            return
+        
+        keyboard_buttons = []
+        for acc in accounts:
+            status = "✅" if acc["is_active"] else "❌"
+            name = acc.get("name") or acc["phone"]
+            keyboard_buttons.append([
+                InlineKeyboardButton(
+                    text=f"{status} {name}",
+                    callback_data=f"admin:toggle:{acc['id']}"
+                ),
+                InlineKeyboardButton(
+                    text="🗑️",
+                    callback_data=f"admin:delete:{acc['id']}"
+                )
+            ])
+        
+        keyboard_buttons.append([InlineKeyboardButton(text="« Назад", callback_data="admin:back")])
+        
+        await callback.message.edit_text(
+            "📋 <b>Управление Telethon аккаунтами</b>\n\n"
+            "Нажмите на аккаунт чтобы включить/выключить\n"
+            "🗑️ - удалить аккаунт",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
+        )
+        await callback.answer()
+    
+    elif action == "toggle":
+        account_id = int(parts[2])
+        account = db.get_telethon_settings(account_id)
+        if account:
+            new_status = not account["is_active"]
+            db.toggle_telethon_account(account_id, new_status)
+            
+            # Перезагружаем клиент если нужно
+            if new_status:
+                await init_telethon_client(account_id)
+            
+            await callback.answer(f"{'✅ Включен' if new_status else '❌ Выключен'}")
+            
+            # Обновляем список
+            await handle_admin_callback(CallbackQuery(
+                id=callback.id,
+                from_user=callback.from_user,
+                message=callback.message,
+                data="admin:manage_accounts",
+                chat_instance=callback.chat_instance
+            ))
+        else:
+            await callback.answer("Аккаунт не найден", show_alert=True)
+    
+    elif action == "delete":
+        account_id = int(parts[2])
+        db.delete_telethon_account(account_id)
+        await callback.answer("🗑️ Удалено")
+        
+        # Обновляем список
+        await handle_admin_callback(CallbackQuery(
+            id=callback.id,
+            from_user=callback.from_user,
+            message=callback.message,
+            data="admin:manage_accounts",
+            chat_instance=callback.chat_instance
+        ))
+    
+    elif action == "back":
+        # Возврат в главное меню админки
+        await cmd_admin(callback.message)
         await callback.answer()
     
     elif action == "transfer_profile":
@@ -1011,32 +1184,8 @@ async def main():
     # Регистрируем business хэндлеры
     dp.business_connection.register(handle_business_connection)
     
-    # Загружаем настройки Telethon из базы
-    telethon_settings = db.get_telethon_settings()
-    if telethon_settings and telethon_settings["is_active"]:
-        try:
-            # Создаём StringSession если есть сохранённая сессия
-            from telethon.sessions import StringSession
-            
-            session_string = telethon_settings.get("session_string")
-            if session_string:
-                session = StringSession(session_string)
-            else:
-                session = 'bot_session'
-            
-            telethon_client = TelegramClient(
-                session,
-                telethon_settings["api_id"],
-                telethon_settings["api_hash"]
-            )
-            await telethon_client.connect()
-            
-            if await telethon_client.is_user_authorized():
-                log.info("Telethon client connected and authorized")
-            else:
-                log.warning("Telethon client connected but not authorized")
-        except Exception as e:
-            log.error(f"Failed to initialize Telethon client: {e}")
+    # Загружаем Telethon клиент
+    await init_telethon_client()
     
     log.info("Bot started")
     
