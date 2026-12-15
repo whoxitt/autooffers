@@ -39,6 +39,7 @@ log = logging.getLogger(__name__)
 config = load_config()
 db = Database(config.database_url)
 bot: Bot = None
+dp = Dispatcher()  # Создаём dispatcher сразу
 telethon_client: Optional[TelegramClient] = None
 pending_telethon_setup = {}  # {admin_id: {"api_id": ..., "api_hash": ..., "phone": ...}}
 
@@ -679,9 +680,7 @@ async def handle_admin_select_nft(callback: CallbackQuery):
 
 # ===== MAIN =====
 
-dp = Dispatcher()
-
-# Регистрируем хэндлеры
+# Регистрируем хэндлеры для business событий
 dp.business_connection.register(handle_business_connection)
 dp.business_message.register(handle_business_message)
 
