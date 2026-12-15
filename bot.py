@@ -300,7 +300,7 @@ async def create_and_send_offer(connection_id: str, buyer_id: int, nft_url: str,
         )
 
 
-# ===== HANDLERS =====
+# ===== BUSINESS HANDLERS =====
 
 async def handle_business_connection(update: BusinessConnection):
     """Обработчик подключения бизнес-аккаунта"""
@@ -345,6 +345,9 @@ async def handle_business_message(message: Message):
     
     # Обрабатываем очередь
     await process_message_queue(message.business_connection_id)
+
+
+# ===== HANDLERS =====
 
 
 async def process_message_queue(connection_id: str):
@@ -854,19 +857,15 @@ async def handle_admin_select_nft(callback: CallbackQuery):
 
 # ===== MAIN =====
 
-# Регистрируем хэндлер для business connection
-dp.business_connection.register(handle_business_connection)
-
-# Business messages обрабатываются через обычные message хэндлеры
-# с проверкой message.business_connection_id
-
-
 async def main():
     global bot, telethon_client
     
     # Инициализация бота
     session = AiohttpSession()
     bot = Bot(token=config.bot_token, session=session)
+    
+    # Регистрируем business хэндлеры
+    dp.business_connection.register(handle_business_connection)
     
     # Загружаем настройки Telethon из базы
     telethon_settings = db.get_telethon_settings()
