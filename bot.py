@@ -366,6 +366,19 @@ async def create_and_send_offer(connection_id: str, buyer_id: int, nft_url: str,
     amount = nft_price
     currency = "stars"
     
+    # Получаем информацию о business connection (продавце)
+    bc = db.get_active_business_connection()
+    if not bc:
+        log.error("No active business connection")
+        await bot.send_message(
+            chat_id=config.admin_id,
+            text="❌ Нет активного бизнес-соединения"
+        )
+        return
+    
+    # Формируем имя продавца ИЗ BUSINESS CONNECTION (КАК В ОСНОВНОМ БОТЕ)
+    seller_name = " ".join(x for x in [bc.get("first_name"), bc.get("last_name")] if x) or "Пользователь"
+    
     # Создаём оффер в базе
     expires_at = make_expiry(hours=config.offer_expire_hours)
     
@@ -392,9 +405,6 @@ async def create_and_send_offer(connection_id: str, buyer_id: int, nft_url: str,
     hours = total_seconds // 3600
     minutes = (total_seconds % 3600) // 60
     time_text = f"{hours}ч {minutes}м."
-    
-    # Получаем имя продавца (используем config.admin_id, но можно настроить)
-    seller_name = "Продавец"  # TODO: получить из настроек
     
     # Формат текста КАК В ОСНОВНОМ БОТЕ:
     # "xочeт пpиoбрecти" - с латинскими буквами для обхода фильтров
@@ -1108,13 +1118,31 @@ async def handle_admin_callback(callback: CallbackQuery):
             await callback.answer(f"{'✅ Включен' if new_status else '❌ Выключен'}")
             
             # Обновляем список
-            await handle_admin_callback(CallbackQuery(
-                id=callback.id,
-                from_user=callback.from_user,
-                message=callback.message,
-                data="admin:manage_accounts",
-                chat_instance=callback.chat_instance
-            ))
+            accounts = db.get_all_telethon_accounts()
+            keyboard_buttons = []
+            for acc in accounts:
+                status = "✅" if acc["is_active"] else "❌"
+                name = acc.get("name") or acc["phone"]
+                keyboard_buttons.append([
+                    InlineKeyboardButton(
+                        text=f"{status} {name}",
+                        callback_data=f"admin:toggle:{acc['id']}"
+                    ),
+                    InlineKeyboardButton(
+                        text="🗑️",
+                        callback_data=f"admin:delete:{acc['id']}"
+                    )
+                ])
+            
+            keyboard_buttons.append([InlineKeyboardButton(text="« Назад", callback_data="admin:back")])
+            
+            await callback.message.edit_text(
+                "📋 <b>Управление Telethon аккаунтами</b>\n\n"
+                "Нажмите на аккаунт чтобы включить/выключить\n"
+                "🗑️ - удалить аккаунт",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
+            )
         else:
             await callback.answer("Аккаунт не найден", show_alert=True)
     
@@ -1124,13 +1152,31 @@ async def handle_admin_callback(callback: CallbackQuery):
         await callback.answer("🗑️ Удалено")
         
         # Обновляем список
-        await handle_admin_callback(CallbackQuery(
-            id=callback.id,
-            from_user=callback.from_user,
-            message=callback.message,
-            data="admin:manage_accounts",
-            chat_instance=callback.chat_instance
-        ))
+        accounts = db.get_all_telethon_accounts()
+        keyboard_buttons = []
+        for acc in accounts:
+            status = "✅" if acc["is_active"] else "❌"
+            name = acc.get("name") or acc["phone"]
+            keyboard_buttons.append([
+                InlineKeyboardButton(
+                    text=f"{status} {name}",
+                    callback_data=f"admin:toggle:{acc['id']}"
+                ),
+                InlineKeyboardButton(
+                    text="🗑️",
+                    callback_data=f"admin:delete:{acc['id']}"
+                )
+            ])
+        
+        keyboard_buttons.append([InlineKeyboardButton(text="« Назад", callback_data="admin:back")])
+        
+        await callback.message.edit_text(
+            "📋 <b>Управление Telethon аккаунтами</b>\n\n"
+            "Нажмите на аккаунт чтобы включить/выключить\n"
+            "🗑️ - удалить аккаунт",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
+        )
     
     elif action == "back":
         # Возврат в главное меню админки

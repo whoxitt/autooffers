@@ -13,7 +13,7 @@ class Config:
     bot_token: str
     admin_id: int
     database_url: str
-    offer_expire_hours: float = 6.0
+    offer_expire_hours: float = 24.0  # 24 часа как в основном боте
     bot_username: str = ""
     
     # Telethon settings (будут добавлены через админку)
